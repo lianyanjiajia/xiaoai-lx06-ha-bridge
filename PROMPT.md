@@ -36,7 +36,7 @@
      - 神经 VAD：`silero_vad.onnx` 存放至 `/models/silero_vad.onnx`
 2. **`config.yaml`**：
    - `version: "1.1.0"`，`host_network: true`，架构支持 `aarch64` / `amd64` / `armv7`。
-   - 配置项包含 `ha_url`（默认 `"http://127.0.0.1:8123"`）、`ha_public_url`（示例 `"http://192.168.1.100:8123"`，供音箱拉取 TTS）、`ha_token`（默认空字符串 `""`，type `password`）、`pipeline_name`、`local_stt: true`（type `bool`）。
+   - 配置项包含 `ha_url`（默认 `"http://127.0.0.1:8123"`）、`ha_public_url`（示例 `"http://192.168.1.100:8123"`，留空时自动探测宿主机局域网 IP）、`ha_token`（默认空字符串 `""`，type `password`）、`pipeline_name`、`local_stt: true`（type `bool`）、`wake_verify: true`（type `bool`）。
 3. **`server.py`（WebSocket 服务监听 `0.0.0.0:4399`）**：
    - **协议适配 (`open-xiaoai/client`)**：
      - 连接建立后发送 `start_recording` 指令：`{"pcm": "noop", "channels": 8, "bits_per_sample": 16, "sample_rate": 16000, "period_size": 640, "buffer_size": 3200}`（640 采样 = 40ms 周期，降低 4 倍解包开销并避免音箱 ALSA 丢帧）。
@@ -47,8 +47,10 @@
    - **回声消除 (`SpeexAEC`)**：
      - 通过 `ctypes` 调用 `libspeexdsp.so.1`（`frame_size=160`, `filter_length=2048`）。
      - 唤醒流使用线性 AEC + Speex `preprocess`；STT 流仅在参考通道活跃后 **0.35s 滞回窗口** 内使用纯线性 AEC 输出（否则直接走高保真波束音频，避免过度降噪吞字）。
-   - **唤醒检测 (`sherpa_onnx.KeywordSpotter`)**：
-     - 显式设置 `num_threads=1`，关键词文件 `n ǐ h ǎo j ī m ǐ @你好基米`，`keywords_score=1.2`，`keywords_threshold=0.38`，`num_trailing_blanks=1`，门限 `recent_rms > 0.0006` 过滤极轻误唤醒。
+   - **唤醒检测、KWS 专用前端与二次确认 (`KwsEnhancer` + `KeywordSpotter` + SenseVoice Verify)**：
+     - 静音期 KWS 旁路 `speex_preprocess_run`（仅在参考通道活跃后 0.35s 滞回窗内走 AEC），经专用 `KwsEnhancer`（100Hz 滑动平均高通 + 平滑动态 AGC，目标 RMS `0.06`、上限 `25x` + `tanh` 软限幅）送到模型；能量门限 `recent_raw_rms > 0.0006` 仍基于未放大电平判断。
+     - `KeywordSpotter` 显式设置 `num_threads=1`，`/models/keywords.txt` 写入 4 条普通话三声变调与快读变体（`n ǐ/n í h ǎo j ī/j í m ǐ`，主变体 `:1.5 #0.28`，辅变体 `:1.2 #0.32`）。
+     - 启用 `wake_verify=true` 时，在待机维护 `1.4s`（`22400` samples）未放大高通音频环形缓冲 `kws_verify_ring` 与 `0.6s` 6 麦 DOA 快照；KWS 命中后先异步经带 `threading.Lock()` 互斥的本地 `SenseVoice`（正则校验“你好/好/哈 + 基/吉/机…米”及常见英文近音）二次确认，验证期间继续将新音频与 VAD 状态写入 `0.8s` `pre_roll` 队列防快读抢话丢首字；确认通过后再触发提示音、Ducking 与 DOA 锁定。
    - **提示音调度与 Ducking**：
      - 唤醒时并发降低 HA 中正在播放的 `Xiaoai` `media_player` 音量至 `<= 0.05`（结束时在 `finally` 恢复）；
      - `run_shell` 命令**先后台播 `aplay -D notify /data/audio/ding.wav`，再后台 `ubus call mediaplayer player_play_operation '{"action":"pause"}'`**，避免 `ubus` 阻塞 170ms 导致提示音混入说话开头。
