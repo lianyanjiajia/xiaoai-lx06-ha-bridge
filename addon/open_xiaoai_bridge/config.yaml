@@ -15,7 +15,7 @@ options:
   ha_token: ""
   pipeline_name: "哈基米"
   local_stt: true
-  wake_verify: true
+  wake_verify: false
 schema:
   ha_url: str
   ha_public_url: str

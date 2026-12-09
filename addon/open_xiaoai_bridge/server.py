@@ -46,7 +46,7 @@ HA_WS = HA_URL.replace("http://", "ws://").replace("https://", "wss://") + "/api
 HA_TOKEN = OPTS["ha_token"]
 PIPELINE_NAME = OPTS.get("pipeline_name", "哈基米")
 LOCAL_STT = OPTS.get("local_stt", True)
-WAKE_VERIFY = OPTS.get("wake_verify", True)
+WAKE_VERIFY = OPTS.get("wake_verify", False)
 
 _speex = ctypes.CDLL("libspeexdsp.so.1")
 _speex.speex_echo_state_init.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -286,10 +286,10 @@ def has_meaningful_text(text: str) -> bool:
 
 
 KEYWORDS_TEXT = (
-    "n ǐ h ǎo j ī m ǐ :1.5 #0.28 @你好基米\n"
-    "n í h ǎo j ī m ǐ :1.5 #0.28 @你好基米\n"
-    "n ǐ h ǎo j í m ǐ :1.2 #0.32 @你好基米\n"
-    "n í h ǎo j í m ǐ :1.2 #0.32 @你好基米\n"
+    "n ǐ h ǎo j ī m ǐ :1.5 #0.30 @你好基米\n"
+    "n í h ǎo j ī m ǐ :1.5 #0.30 @你好基米\n"
+    "n ǐ h ǎo j í m ǐ :1.2 #0.34 @你好基米\n"
+    "n í h ǎo j í m ǐ :1.2 #0.34 @你好基米\n"
 )
 
 with open("/models/keywords.txt", "w", encoding="utf-8") as kf:
@@ -305,7 +305,7 @@ kws = sherpa_onnx.KeywordSpotter(
     num_threads=1,
     max_active_paths=8,
     keywords_score=1.5,
-    keywords_threshold=0.30,
+    keywords_threshold=0.32,
     num_trailing_blanks=1,
 )
 log.info("Loaded KWS model (num_threads=1, 4 tone-sandhi variants)")
@@ -578,6 +578,20 @@ async def duck_ma_player(duck: bool, saved_state: dict):
         log.debug("Duck player skipped: %s", e)
 
 
+async def set_wake_led(speaker_ws, on: bool):
+    cmd = "/bin/show_led 1 >/dev/null 2>&1 &" if on else "/bin/shut_led 1 >/dev/null 2>&1 &"
+    try:
+        await speaker_ws.send(json.dumps({
+            "Request": {
+                "id": str(uuid.uuid4()),
+                "command": "run_shell",
+                "payload": cmd,
+            }
+        }))
+    except Exception as e:
+        log.debug("LED toggle skipped: %s", e)
+
+
 async def play_tts(speaker_ws, tts_url: str, reply_text: str):
     full_url = tts_url if tts_url.startswith("http") else f"{HA_PUBLIC_URL}{tts_url}"
     full_url = full_url.replace("http://127.0.0.1:8123", HA_PUBLIC_URL)
@@ -592,7 +606,7 @@ async def play_tts(speaker_ws, tts_url: str, reply_text: str):
     await asyncio.sleep(max(1.8, min(8.0, len(reply_text) * 0.22)))
 
 
-async def process_utterance(norm: np.ndarray, active_rms: float, gain: float, speaker_ws, saved_state: dict):
+async def process_utterance(norm: np.ndarray, active_rms: float, gain: float, speaker_ws, saved_state: dict, state: dict, wake_seq: int):
     dur = len(norm) / SAMPLE_RATE
     try:
         tts_url = None
@@ -615,6 +629,8 @@ async def process_utterance(norm: np.ndarray, active_rms: float, gain: float, sp
             await play_tts(speaker_ws, tts_url, reply_text)
     finally:
         await duck_ma_player(False, saved_state)
+        if state.get("wake_seq") == wake_seq:
+            await set_wake_led(speaker_ws, False)
 
 
 async def handle_speaker(ws):
@@ -649,6 +665,7 @@ async def handle_speaker(ws):
         "pending_speech": False,
         "pending_last_voice_ts": 0.0,
         "wake_ts": 0.0,
+        "wake_seq": 0,
         "last_voice_ts": 0.0,
         "utt_chunks": [],
         "utt_samples": 0,
@@ -675,12 +692,13 @@ async def handle_speaker(ws):
         else:
             beamformer.unlock_doa()
 
+        state["wake_seq"] += 1
         asyncio.create_task(duck_ma_player(True, saved_state))
         await ws.send(json.dumps({
             "Request": {
                 "id": str(uuid.uuid4()),
                 "command": "run_shell",
-                "payload": "aplay -D notify /data/audio/ding.wav >/dev/null 2>&1 & ubus call mediaplayer player_play_operation '{\"action\":\"pause\"}' >/dev/null 2>&1 &",
+                "payload": "/bin/show_led 1 >/dev/null 2>&1 & aplay -D notify /data/audio/ding.wav >/dev/null 2>&1 & ubus call mediaplayer player_play_operation '{\"action\":\"pause\"}' >/dev/null 2>&1 &",
             }
         }))
         if from_verify and state["pending_speech"]:
@@ -837,12 +855,13 @@ async def handle_speaker(ws):
                             state["utt_chunks"] = []
                             state["utt_samples"] = 0
                             asyncio.create_task(duck_ma_player(False, saved_state))
+                            asyncio.create_task(set_wake_led(ws, False))
                         else:
                             utt = np.concatenate(state["utt_chunks"])
                             state["utt_chunks"] = []
                             state["utt_samples"] = 0
                             norm, active_rms, gain = normalize_utterance(utt)
-                            asyncio.create_task(process_utterance(norm, active_rms, gain, ws, saved_state))
+                            asyncio.create_task(process_utterance(norm, active_rms, gain, ws, saved_state, state, state["wake_seq"]))
                 continue
 
             if state["verifying_wake"]:

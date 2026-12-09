@@ -23,7 +23,7 @@ flowchart LR
         ASSIST["HA Assist Pipeline<br/>(intent -> LLM / 本地意图 -> TTS)"]
 
         CLIENT <-->|"8ch PCM / Shell 控制"| BRIDGE
-        BRIDGE -->|"1. KwsEnhancer (25x AGC) + 按需 Speex<br/>2. KWS (你好基米 4变调变体)<br/>3. SenseVoice 二次唤醒确认 + 6麦 GCC-PHAT DOA"| VAD["Silero VAD + 100Hz HPF<br/>+ 活跃帧统一归一化 (<=50x)"]
+        BRIDGE -->|"1. KwsEnhancer (25x AGC) + 按需 Speex<br/>2. KWS (你好基米 4变调变体 0延迟)<br/>3. 唤醒亮灯 (led L:1) + 6麦 DOA"| VAD["Silero VAD + 100Hz HPF<br/>+ 活跃帧统一归一化 (<=50x)"]
         VAD -->|"整句 float32"| ASR["本地 SenseVoice-Small INT8<br/>(~0.87s / 2s 音频)"]
         ASR -->|"start_stage: intent"| ASSIST
         ASSIST -->|"tts_url"| BRIDGE
@@ -39,7 +39,7 @@ flowchart LR
 | 维度 | 方案设计与实测表现 |
 | :--- | :--- |
 | **硬件兼容** | 保留 `idootop/open-xiaoai` 补丁版官方 `1.94.13` 固件在 A/B 双分区（`boot0`/`boot1`），保留蓝牙、红外、LED、按键与 ALSA `dmixer` 混音 |
-| **本地唤醒与防误触 (KWS + 二次确认)** | `sherpa-onnx-kws-zipformer-wenetspeech-3.3M`（含 `n ǐ/n í` 三声变调与快读 4 变体）+ 专用 `KwsEnhancer`（100Hz 高通 + 25× 动态增益 + 非放歌绕过 Speex）+ 本地 **SenseVoice 1.4s 唤醒二次确认**（`wake_verify: true`），高召回同时近乎零误触发 |
+| **本地唤醒与灯光反馈 (KWS + LED)** | `sherpa-onnx-kws-zipformer-wenetspeech-3.3M`（含 `n ǐ/n í` 三声变调与快读 4 变体，`#0.30/#0.34` 紧阈值）+ 专用 `KwsEnhancer`（100Hz 高通 + 25× 动态增益 + 非放歌绕过 Speex）+ 唤醒瞬间调用 `/bin/show_led 1` 亮起原厂环形灯，播报结束后 `/bin/shut_led 1` 熄灭；默认 `wake_verify: false` **0 延迟即时唤醒**（也可按需开启二次确认） |
 | **6 麦定向 + 回声消除** | 待机全向 6 麦均值降噪；唤醒瞬间通过 300–3500Hz **GCC-PHAT** 从唤醒快照计算并锁定声源方向延迟，消除逐帧跳变失真；使用通道 `6..7`（`TDMOUT_B`）做硬件参考实现线性 `SpeexAEC` |
 | **短句识别优化** | 针对 LX06 原始语音电平极低（`-60 dBFS`）问题，在静音端点检测（Silero VAD + 验证期 `pre_roll` 衔接）完成后做**整句活跃帧统一 RMS 归一化**（最大增益 50× + `tanh` 软限幅），「关灯/开灯/暂停」首字清晰不吞字 |
 | **本地高精度 ASR** | `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8`（`language="zh"`, `use_itn=True`），在 4 核 Cortex-A55（HA Green）上 2 秒音频推理约 **0.87 秒** |
@@ -85,7 +85,7 @@ xiaoai-lx06-ha-bridge/
    - `ha_token`: 在 Home Assistant 个人头像页面生成的长期访问令牌
    - `pipeline_name`: HA Assist 语音助手流水线名称（如 `哈基米` / `Assist`）
    - `local_stt`: `true`（启用内置 SenseVoice INT8；如需回退云端 STT 可改为 `false`）
-   - `wake_verify`: `true`（启用 SenseVoice 1.4s 唤醒词二次确认，显著降低误唤醒）
+   - `wake_verify`: `false`（默认 0 延迟即时唤醒；若环境极度嘈杂可设为 `true` 开启 SenseVoice 1.4s 唤醒词二次确认）
 4. 启动插件，观察日志确认出现：
    - `Loaded local SenseVoice ASR: /models/sensevoice/model.int8.onnx`
    - `HA WS connected, cached pipeline ...`

@@ -36,7 +36,7 @@
      - 神经 VAD：`silero_vad.onnx` 存放至 `/models/silero_vad.onnx`
 2. **`config.yaml`**：
    - `version: "1.1.0"`，`host_network: true`，架构支持 `aarch64` / `amd64` / `armv7`。
-   - 配置项包含 `ha_url`（默认 `"http://127.0.0.1:8123"`）、`ha_public_url`（示例 `"http://192.168.1.100:8123"`，留空时自动探测宿主机局域网 IP）、`ha_token`（默认空字符串 `""`，type `password`）、`pipeline_name`、`local_stt: true`（type `bool`）、`wake_verify: true`（type `bool`）。
+   - 配置项包含 `ha_url`（默认 `"http://127.0.0.1:8123"`）、`ha_public_url`（示例 `"http://192.168.1.100:8123"`，留空时自动探测宿主机局域网 IP）、`ha_token`（默认空字符串 `""`，type `password`）、`pipeline_name`、`local_stt: true`（type `bool`）、`wake_verify: false`（type `bool`）。
 3. **`server.py`（WebSocket 服务监听 `0.0.0.0:4399`）**：
    - **协议适配 (`open-xiaoai/client`)**：
      - 连接建立后发送 `start_recording` 指令：`{"pcm": "noop", "channels": 8, "bits_per_sample": 16, "sample_rate": 16000, "period_size": 640, "buffer_size": 3200}`（640 采样 = 40ms 周期，降低 4 倍解包开销并避免音箱 ALSA 丢帧）。
@@ -49,11 +49,11 @@
      - 唤醒流使用线性 AEC + Speex `preprocess`；STT 流仅在参考通道活跃后 **0.35s 滞回窗口** 内使用纯线性 AEC 输出（否则直接走高保真波束音频，避免过度降噪吞字）。
    - **唤醒检测、KWS 专用前端与二次确认 (`KwsEnhancer` + `KeywordSpotter` + SenseVoice Verify)**：
      - 静音期 KWS 旁路 `speex_preprocess_run`（仅在参考通道活跃后 0.35s 滞回窗内走 AEC），经专用 `KwsEnhancer`（100Hz 滑动平均高通 + 平滑动态 AGC，目标 RMS `0.06`、上限 `25x` + `tanh` 软限幅）送到模型；能量门限 `recent_raw_rms > 0.0006` 仍基于未放大电平判断。
-     - `KeywordSpotter` 显式设置 `num_threads=1`，`/models/keywords.txt` 写入 4 条普通话三声变调与快读变体（`n ǐ/n í h ǎo j ī/j í m ǐ`，主变体 `:1.5 #0.28`，辅变体 `:1.2 #0.32`）。
-     - 启用 `wake_verify=true` 时，在待机维护 `1.4s`（`22400` samples）未放大高通音频环形缓冲 `kws_verify_ring` 与 `0.6s` 6 麦 DOA 快照；KWS 命中后先异步经带 `threading.Lock()` 互斥的本地 `SenseVoice`（正则校验“你好/好/哈 + 基/吉/机…米”及常见英文近音）二次确认，验证期间继续将新音频与 VAD 状态写入 `0.8s` `pre_roll` 队列防快读抢话丢首字；确认通过后再触发提示音、Ducking 与 DOA 锁定。
-   - **提示音调度与 Ducking**：
+     - `KeywordSpotter` 显式设置 `num_threads=1`，`/models/keywords.txt` 写入 4 条普通话三声变调与快读变体（`n ǐ/n í h ǎo j ī/j í m ǐ`，主变体 `:1.5 #0.30`，辅变体 `:1.2 #0.34`，整体 `keywords_threshold=0.32`）。
+     - 默认 `wake_verify=false` 实现 0 延迟即时唤醒；若开启 `wake_verify=true`，可在待机维护 `1.4s`（`22400` samples）环形缓冲与 `0.6s` DOA 快照做异步 SenseVoice 二次确认（验证期间继续将新音频写入 `0.8s` `pre_roll` 防抢话丢首字）。
+   - **唤醒灯光、提示音调度与 Ducking**：
      - 唤醒时并发降低 HA 中正在播放的 `Xiaoai` `media_player` 音量至 `<= 0.05`（结束时在 `finally` 恢复）；
-     - `run_shell` 命令**先后台播 `aplay -D notify /data/audio/ding.wav`，再后台 `ubus call mediaplayer player_play_operation '{"action":"pause"}'`**，避免 `ubus` 阻塞 170ms 导致提示音混入说话开头。
+     - `run_shell` 命令并发执行**点亮原厂唤醒灯环 `/bin/show_led 1`、先后台播 `aplay -D notify /data/audio/ding.wav`，再后台 `ubus call mediaplayer player_play_operation '{"action":"pause"}'`**；跳过录音或 TTS 播报结束 `finally` 时以 `wake_seq` 防并发误灭，调用 `/bin/shut_led 1` 熄灯。
    - **Silero VAD + 0.35s 前卷 + 整句统一 RMS 归一化**：
      - 由于 LX06 远场说话原始电平仅 `-60 dBFS`，需通过零漂移 ~100Hz 滑动平均高通（`window=161`）后，用 `np.tanh(hp_f32 * 25.0)` 预放大再送入 `SileroVAD`（`threshold=0.35`, `min_silence_duration=0.45`, `min_speech_duration=0.15`, `window_size=512`），且仅在 `ref_rms < 0.004` 时送入 VAD 防止提示音误触发；同时辅以能量兜底 `hp_rms > 0.0025 and ref_rms < 0.003`。
      - 检测到说话前用 `0.35s`（`5600` samples）`pre_roll` 缓存防吞首字；说完静默 `0.35s`（结合 VAD hang-over 总计约 0.8s）或无声超时 `4.0s` / 最长 `8.0s` 截断。
